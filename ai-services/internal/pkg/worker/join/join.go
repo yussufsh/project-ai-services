@@ -19,8 +19,11 @@ package join
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -115,23 +118,25 @@ func runRegistrationLoop(ctx context.Context, rt runtime.Runtime, pr *workercadd
 // register calls the Register RPC once and returns the worker name bound by
 // the control plane.
 func register(ctx context.Context, opts workertypes.GrpcStreamOptions, rt types.RuntimeType) (string, error) {
+	return registerInto(ctx, opts, rt, workerconstants.WorkerTLSDir)
+}
+
+// registerInto is register with an explicit TLS directory.
+func registerInto(ctx context.Context, opts workertypes.GrpcStreamOptions, rt types.RuntimeType, tlsDir string) (string, error) {
 	logger.InfolnCtx(ctx, "Registering worker with catalog control plane...")
 
-	tlsDir := workerconstants.WorkerTLSDir
 	// 1. Generate local ECDSA P-256 key + CSR — private key never transmitted.
 	keyPEM, csrPEM, err := generateKeyAndCSR()
 	if err != nil {
 		return "", err
 	}
 
-	// 2. Dial the gateway for bootstrap. ca.crt may not exist yet on first run,
-	//    so buildTLSConfig falls back to InsecureSkipVerify (TOFU) if absent.
-	tlsCfg, err := buildTLSConfig(opts.GatewayAddr, tlsDir, nil)
+	// 2. Dial the gateway for bootstrap. The gateway is authenticated before the
+	//    token or CSR is sent: by the operator-supplied certificate fingerprint,
+	//    or — when re-registering — by the CA persisted from a prior enrollment.
+	tlsCfg, err := buildRegisterTLSConfig(opts, tlsDir)
 	if err != nil {
 		return "", err
-	}
-	if tlsCfg.InsecureSkipVerify {
-		logger.WarningfCtx(ctx, "worker join: ca.crt not present, bootstrap connection will use InsecureSkipVerify")
 	}
 
 	conn, err := grpc.NewClient(opts.GatewayAddr, grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg)))
@@ -152,8 +157,8 @@ func register(ctx context.Context, opts workertypes.GrpcStreamOptions, rt types.
 	}
 
 	// 4. Write TLS material to disk (see tls.go: writeTLSMaterial).
-	if len(resp.GetTlsCertPem()) == 0 {
-		return "", fmt.Errorf("gateway returned empty certificate — registration failed")
+	if len(resp.GetTlsCertPem()) == 0 || len(resp.GetCaCertPem()) == 0 {
+		return "", fmt.Errorf("gateway returned empty certificate or CA — registration failed")
 	}
 	if err := writeTLSMaterial(tlsDir, resp.GetTlsCertPem(), keyPEM, resp.GetCaCertPem()); err != nil {
 		return "", err
@@ -163,6 +168,21 @@ func register(ctx context.Context, opts workertypes.GrpcStreamOptions, rt types.
 	// Recover the worker name from the signed cert — the gateway embeds the
 	// token-bound worker name as the cert CN, so no separate response field is needed.
 	return workercommon.WorkerNameFromCert(tlsDir)
+}
+
+// buildRegisterTLSConfig selects how the gateway is authenticated for the
+// Register call. An explicit fingerprint always wins; otherwise a previously
+// persisted CA is used. With neither, registration is refused.
+func buildRegisterTLSConfig(opts workertypes.GrpcStreamOptions, tlsDir string) (*tls.Config, error) {
+	if opts.GatewayFingerprint != "" {
+		return buildBootstrapTLSConfig(opts.GatewayFingerprint)
+	}
+
+	if _, err := os.Stat(filepath.Join(tlsDir, caCertFile)); err == nil {
+		return buildTLSConfig(opts.GatewayAddr, tlsDir, nil)
+	}
+
+	return buildBootstrapTLSConfig("")
 }
 
 // ─── command-stream loop ──────────────────────────────────────────────────────

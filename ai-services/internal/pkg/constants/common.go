@@ -137,16 +137,17 @@ const (
 )
 
 const (
-	TokenFlag             = "token"
-	BaseDirFlag           = "basedir"
-	HTTPSPortFlag         = "https-port"
-	DomainNameFlag        = "domain-name"
-	SSLCertFlag           = "ssl-cert"
-	SSLKeyFlag            = "ssl-key"
-	AddHostFlag           = "add-host"
-	SkipLocalWorkerFlag   = "skip-local-worker"
-	WorkerGatewayPortFlag = "workergateway-port"
-	TimeoutFlag           = "timeout"
+	TokenFlag              = "token"
+	GatewayFingerprintFlag = "gateway-fingerprint"
+	BaseDirFlag            = "basedir"
+	HTTPSPortFlag          = "https-port"
+	DomainNameFlag         = "domain-name"
+	SSLCertFlag            = "ssl-cert"
+	SSLKeyFlag             = "ssl-key"
+	AddHostFlag            = "add-host"
+	SkipLocalWorkerFlag    = "skip-local-worker"
+	WorkerGatewayPortFlag  = "workergateway-port"
+	TimeoutFlag            = "timeout"
 
 	ResetPasswordFlag   = "reset-password"
 	ResetPodmanAuthFlag = "reset-podman-auth"
