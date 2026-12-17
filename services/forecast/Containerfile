@@ -1,3 +1,49 @@
+# Builds the CatBoost wheel from source. CatBoost 1.2.8 is the first release that allows numpy 2.x (1.2.7
+# needs numpy<2, which breaks pyarrow 26 and the numpy 2.x in service-base), but PyPI has no ppc64le wheel
+# for it. This stage follows the service-base prebuilder, kept here so service-base need not be rebuilt.
+# The version is read from requirements.txt. The compilers stay in this stage; only the wheel is
+# installed into the final image.
+# TODO: move this into images/service-base/prebuilder at the next service-base rebuild, or publish the wheel
+# to wheels.developerfirst.ibm.com, then drop this stage.
+FROM registry.access.redhat.com/ubi9/ubi:9.9 AS catboost-builder
+
+RUN yum install -y --setopt=tsflags=nodocs gcc gcc-c++ clang lld make git perl-core python3.12-devel python3.12-pip && \
+    yum clean all && rm -rf /var/cache/yum
+
+# CatBoost's setup.py needs these at build time (cmake, ninja and conan drive the native build).
+RUN python3.12 -m pip install --upgrade pip setuptools wheel && \
+    python3.12 -m pip install cmake ninja "conan~=2.4.1" "cython~=3.0.10" numpy==2.4.4 \
+        --extra-index-url https://wheels.developerfirst.ibm.com/ppc64le/linux \
+        --prefer-binary
+
+# CatBoost's conanfile requires ragel and yasm as Conan tools. As in the ppc64le build script
+# (https://github.com/ppc64le/build-scripts/blob/master/c/catboost/catboost-1.2.7_ubi_9.6.sh), those two
+# requirements are commented out below and ragel is built from source instead. yasm is not replaced, as it
+# only assembles x86 sources.
+RUN curl -fsSL https://www.colm.net/files/ragel/ragel-6.10.tar.gz | tar -xz -C /tmp && \
+    cd /tmp/ragel-6.10 && ./configure --prefix=/usr/local && make -j"$(nproc)" && make install && \
+    rm -rf /tmp/ragel-6.10
+
+ENV CC=clang CXX=clang++
+
+COPY forecast/requirements.txt /tmp/requirements.txt
+
+# --no-widget skips the Jupyter widget (and its Node.js build), which the service does not need.
+RUN CATBOOST_VERSION="$(sed -n 's/^catboost==\([0-9][0-9.]*\).*/\1/p' /tmp/requirements.txt)" && \
+    test -n "${CATBOOST_VERSION}" && \
+    mkdir /src && \
+    curl -fsSL "https://files.pythonhosted.org/packages/source/c/catboost/catboost-${CATBOOST_VERSION}.tar.gz" \
+        | tar -xz -C /src && \
+    cd /src/catboost-${CATBOOST_VERSION} && \
+    sed -i -e 's/^\([[:space:]]*\)\(self\.tool_requires("yasm\/.*")\)/\1#\2/' \
+           -e 's/^\([[:space:]]*\)\(self\.tool_requires("ragel\/.*")\)/\1#\2/' \
+           catboost_all_src/conanfile.py && \
+    PYTAG="$(python3.12 -c 'import sys; print(f"{sys.version_info.major}{sys.version_info.minor}")')" && \
+    mkdir -p "build/temp.linux-$(uname -m)-cpython-${PYTAG}/bin" && \
+    ln -s /usr/local/bin/ragel "build/temp.linux-$(uname -m)-cpython-${PYTAG}/bin/ragel" && \
+    conan profile detect --force && \
+    python3.12 setup.py bdist_wheel --no-widget --dist-dir /wheels
+
 FROM icr.io/ai-services-cicd/service-base:v0.0.53
 
 WORKDIR /opt/services/forecast
@@ -12,12 +58,14 @@ COPY forecast/ .
 # the training worker cannot import pyarrow).
 # The base venv ships without pip; bootstrap it only to install the service deps,
 # then strip it again so the runtime image stays pip-free.
-RUN microdnf install -y libgomp libatomic && \
+RUN --mount=type=bind,from=catboost-builder,source=/wheels,target=/wheels,ro \
+    microdnf install -y libgomp libatomic && \
     microdnf clean all && \
     source /var/venv/bin/activate && \
     python -m ensurepip --upgrade && \
     python -m pip install --upgrade pip && \
     python -m pip install -r requirements.txt \
+        --find-links /wheels \
         --extra-index-url https://wheels.developerfirst.ibm.com/ppc64le/linux \
         --prefer-binary && \
     python -m pip cache purge && \
@@ -37,7 +85,7 @@ RUN microdnf install -y libgomp libatomic && \
 # workaround if a fixed wheel or base image makes it unnecessary.
 ENV GLIBC_TUNABLES=glibc.rtld.optional_static_tls=262144
 
-RUN /var/venv/bin/python -c "import sklearn.model_selection, lightgbm"
+RUN /var/venv/bin/python -c "import sklearn.model_selection, lightgbm, catboost, pyarrow"
 
 CMD ["/var/venv/bin/python", "-m", "uvicorn", "app:app", \
      "--host", "0.0.0.0", "--port", "8500", \
